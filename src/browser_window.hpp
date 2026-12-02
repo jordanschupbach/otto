@@ -29,6 +29,7 @@ public:
 
 private:
     struct Tab;
+    struct ClosedTab;
 
     ~BrowserWindow();
 
@@ -38,7 +39,9 @@ private:
     // Tabs. `position` -1 appends; otherwise inserts at that index.
     Tab* new_tab(const std::string& input, bool select, int position = -1);
     Tab* add_tab(WebKitWebView* view, bool select, int position);
-    void close_tab(Tab* tab);
+    void close_tab(Tab* tab, bool redoing = false);
+    void undo_close_tab();
+    void redo_close_tab();
     void select_relative_tab(int offset);
     Tab* current_tab() const;
     Tab* tab_of(const Pane* pane) const;
@@ -81,6 +84,8 @@ private:
     WebKitUserContentManager* content_manager_ = nullptr;  // page scripts; shared likewise
 
     std::vector<std::unique_ptr<Tab>> tabs_;
+    std::vector<ClosedTab> closed_tabs_;
+    std::vector<Tab*> reopened_tabs_;
 };
 
 }  // namespace otto

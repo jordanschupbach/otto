@@ -10,6 +10,7 @@ namespace otto {
 namespace {
 
 constexpr const char* kTabDataKey = "otto-tab";
+constexpr size_t kClosedTabLimit = 32;
 
 // The active pane gets an accent border, but only while a tab is split:
 // with a single pane there is nothing to distinguish.
@@ -53,6 +54,14 @@ void replace_child(GtkWidget* parent, GtkWidget* old, GtkWidget* replacement) {
     }
 }
 
+GtkPaned* make_split(GtkOrientation orientation) {
+    auto* paned = GTK_PANED(gtk_paned_new(orientation));
+    gtk_paned_set_shrink_start_child(paned, FALSE);
+    gtk_paned_set_shrink_end_child(paned, FALSE);
+    gtk_widget_set_hexpand(GTK_WIDGET(paned), TRUE);
+    gtk_widget_set_vexpand(GTK_WIDGET(paned), TRUE);
+    return paned;
+}
 
 }  // namespace
 
@@ -64,6 +73,45 @@ struct BrowserWindow::Tab {
     GtkWidget* label_box = nullptr;
     GtkLabel* title = nullptr;
     GtkWidget* spinner = nullptr;
+};
+
+struct BrowserWindow::ClosedTab {
+    struct Node {
+        WebKitWebViewSessionState* session = nullptr;
+        std::string input;
+        double zoom = 1.0;
+        bool active = false;
+        GtkOrientation orientation = GTK_ORIENTATION_HORIZONTAL;
+        int divider = 0;
+        std::unique_ptr<Node> start;
+        std::unique_ptr<Node> end;
+
+        ~Node() {
+            if (session) webkit_web_view_session_state_unref(session);
+        }
+
+        static std::unique_ptr<Node> capture(const Tab& tab, GtkWidget* widget) {
+            auto node = std::make_unique<Node>();
+            if (GTK_IS_PANED(widget)) {
+                auto* paned = GTK_PANED(widget);
+                node->orientation = gtk_orientable_get_orientation(GTK_ORIENTABLE(paned));
+                node->divider = gtk_paned_get_position(paned);
+                node->start = capture(tab, gtk_paned_get_start_child(paned));
+                node->end = capture(tab, gtk_paned_get_end_child(paned));
+            } else {
+                const auto pane = std::find_if(tab.panes.begin(), tab.panes.end(),
+                    [widget](const auto& p) { return p->widget() == widget; });
+                node->session = webkit_web_view_get_session_state((*pane)->view());
+                node->input = (*pane)->current_input();
+                node->zoom = webkit_web_view_get_zoom_level((*pane)->view());
+                node->active = pane->get() == tab.active;
+            }
+            return node;
+        }
+    };
+
+    int position;
+    std::unique_ptr<Node> root;
 };
 
 // ---------------------------------------------------------------------------
@@ -95,7 +143,7 @@ void BrowserWindow::setup_page_scripts() {
                      G_CALLBACK(on_script_message), this);
 }
 
-// Messages from our page scripts: {type: "open-in-new-tab", url}.
+// Messages from the isolated page shortcuts.
 void BrowserWindow::on_script_message(WebKitUserContentManager*, JSCValue* message,
                                       BrowserWindow* self) {
     if (!jsc_value_is_object(message)) return;
@@ -106,6 +154,10 @@ void BrowserWindow::on_script_message(WebKitUserContentManager*, JSCValue* messa
         g_autoptr(JSCValue) url_value = jsc_value_object_get_property(message, "url");
         g_autofree char* url = jsc_value_to_string(url_value);
         if (url && *url) self->new_tab(url, false, self->insert_position_after_current());
+    } else if (g_strcmp0(type, "undo-close-tab") == 0) {
+        self->undo_close_tab();
+    } else if (g_strcmp0(type, "redo-close-tab") == 0) {
+        self->redo_close_tab();
     } else {
         g_warning("Unknown page script message type: %s", type ? type : "(null)");
     }
@@ -241,11 +293,13 @@ BrowserWindow::Tab* BrowserWindow::add_tab(WebKitWebView* view, bool select, int
     gtk_widget_add_css_class(tab->root, "otto-tab");
     g_object_set_data(G_OBJECT(tab->root), kTabDataKey, tab);
 
-    auto pane = std::make_unique<Pane>(static_cast<PaneHost*>(this), view);
-    gtk_box_append(GTK_BOX(tab->root), pane->widget());
-    tab->active = pane.get();
-    pane->set_active(true);
-    tab->panes.push_back(std::move(pane));
+    if (view) {
+        auto pane = std::make_unique<Pane>(static_cast<PaneHost*>(this), view);
+        gtk_box_append(GTK_BOX(tab->root), pane->widget());
+        tab->active = pane.get();
+        pane->set_active(true);
+        tab->panes.push_back(std::move(pane));
+    }
 
     // Tab label: [spinner] title [×]
     tab->label_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -292,8 +346,14 @@ BrowserWindow::Tab* BrowserWindow::add_tab(WebKitWebView* view, bool select, int
     return tab;
 }
 
-void BrowserWindow::close_tab(Tab* tab) {
+void BrowserWindow::close_tab(Tab* tab, bool redoing) {
     int index = gtk_notebook_page_num(notebook_, tab->root);
+    if (!redoing) reopened_tabs_.clear();
+    if (tabs_.size() > 1) {
+        auto tree = ClosedTab::Node::capture(*tab, gtk_widget_get_first_child(tab->root));
+        if (closed_tabs_.size() == kClosedTabLimit) closed_tabs_.erase(closed_tabs_.begin());
+        closed_tabs_.push_back({index, std::move(tree)});
+    }
 
     // Panes disconnect their handlers here; their widgets stay alive inside
     // the page until it's removed below.
@@ -305,6 +365,51 @@ void BrowserWindow::close_tab(Tab* tab) {
     std::erase_if(tabs_, [tab](const auto& t) { return t.get() == tab; });
 
     if (tabs_.empty()) gtk_window_destroy(window_);
+}
+
+void BrowserWindow::undo_close_tab() {
+    if (closed_tabs_.empty()) return;
+    auto snapshot = std::move(closed_tabs_.back());
+    closed_tabs_.pop_back();
+    Tab* tab = add_tab(nullptr, false, snapshot.position);
+
+    Pane* active = nullptr;
+    auto restore = [&](auto&& self, const ClosedTab::Node& node) -> GtkWidget* {
+        if (node.start) {
+            GtkPaned* paned = make_split(node.orientation);
+            gtk_paned_set_start_child(paned, self(self, *node.start));
+            gtk_paned_set_end_child(paned, self(self, *node.end));
+            gtk_paned_set_position(paned, node.divider);
+            return GTK_WIDGET(paned);
+        }
+
+        WebKitWebView* view = create_web_view();
+        auto owned = std::make_unique<Pane>(static_cast<PaneHost*>(this), view);
+        Pane* pane = owned.get();
+        tab->panes.push_back(std::move(owned));
+        if (node.active) active = pane;
+        webkit_web_view_set_zoom_level(view, node.zoom);
+        if (node.session) webkit_web_view_restore_session_state(view, node.session);
+        auto* list = webkit_web_view_get_back_forward_list(view);
+        if (auto* item = webkit_back_forward_list_get_current_item(list))
+            webkit_web_view_go_to_back_forward_list_item(view, item);
+        else
+            pane->load_when_idle(node.input);
+        return pane->widget();
+    };
+
+    gtk_box_append(GTK_BOX(tab->root), restore(restore, *snapshot.root));
+    if (tab->panes.size() > 1) gtk_widget_add_css_class(tab->root, "otto-split");
+    activate_pane(tab, active ? active : tab->panes.front().get());
+    reopened_tabs_.push_back(tab);
+    gtk_notebook_set_current_page(notebook_, gtk_notebook_page_num(notebook_, tab->root));
+}
+
+void BrowserWindow::redo_close_tab() {
+    if (reopened_tabs_.empty()) return;
+    Tab* tab = reopened_tabs_.back();
+    reopened_tabs_.pop_back();
+    close_tab(tab, true);
 }
 
 void BrowserWindow::select_relative_tab(int offset) {
@@ -396,20 +501,16 @@ void BrowserWindow::split_active_pane(GtkOrientation orientation) {
     int extent = orientation == GTK_ORIENTATION_HORIZONTAL ? gtk_widget_get_width(old)
                                                            : gtk_widget_get_height(old);
 
-    GtkWidget* paned = gtk_paned_new(orientation);
-    gtk_paned_set_shrink_start_child(GTK_PANED(paned), FALSE);
-    gtk_paned_set_shrink_end_child(GTK_PANED(paned), FALSE);
-    gtk_widget_set_hexpand(paned, TRUE);
-    gtk_widget_set_vexpand(paned, TRUE);
-    replace_child(parent, old, paned);
+    GtkPaned* paned = make_split(orientation);
+    replace_child(parent, old, GTK_WIDGET(paned));
 
     auto fresh = std::make_unique<Pane>(static_cast<PaneHost*>(this), create_web_view());
     Pane* pane = fresh.get();
     tab->panes.push_back(std::move(fresh));
 
-    gtk_paned_set_start_child(GTK_PANED(paned), old);
-    gtk_paned_set_end_child(GTK_PANED(paned), pane->widget());
-    if (extent > 0) gtk_paned_set_position(GTK_PANED(paned), extent / 2);
+    gtk_paned_set_start_child(paned, old);
+    gtk_paned_set_end_child(paned, pane->widget());
+    if (extent > 0) gtk_paned_set_position(paned, extent / 2);
 
     gtk_widget_add_css_class(tab->root, "otto-split");
     activate_pane(tab, pane);

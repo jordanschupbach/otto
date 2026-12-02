@@ -12,7 +12,7 @@ constexpr Binding kBindings[] = {
     // Navigation (active pane)
     {"win.back", "<Alt>Left"},
     {"win.forward", "<Alt>Right"},
-    {"win.reload", "<Control>r|F5"},
+    {"win.reload", "F5"},
     {"win.focus-address", "<Control>l|F6"},
 
     // Panes, mep-style: Alt+v side by side, Alt+s stacked, Alt+h/j/k/l to move.

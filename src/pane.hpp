@@ -49,6 +49,7 @@ public:
     // its web process, which takes ~5 ms; this keeps that out of the action that
     // created the view (e.g. the Ctrl+T handler). A later load() replaces it.
     void load_when_idle(const std::string& input);
+    std::string current_input() const;
     void go_back();
     void go_forward();
     void reload_or_stop();

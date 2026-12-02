@@ -52,7 +52,7 @@ Pane::Pane(PaneHost* host, WebKitWebView* view) : host_(host), view_(view) {
     };
     back_ = make_button("go-previous-symbolic", "Back (Alt+Left)");
     forward_ = make_button("go-next-symbolic", "Forward (Alt+Right)");
-    reload_ = make_button("view-refresh-symbolic", "Reload (Ctrl+R)");
+    reload_ = make_button("view-refresh-symbolic", "Reload (F5)");
     connect(back_, "clicked", [](GtkButton*, Pane* p) { p->go_back(); });
     connect(forward_, "clicked", [](GtkButton*, Pane* p) { p->go_forward(); });
     connect(reload_, "clicked", [](GtkButton*, Pane* p) { p->reload_or_stop(); });
@@ -181,6 +181,12 @@ void Pane::load_when_idle(const std::string& input) {
     }, this);
 }
 
+std::string Pane::current_input() const {
+    if (pending_load_) return pending_uri_;
+    if (const char* uri = webkit_web_view_get_uri(view_)) return uri;
+    return "about:blank";
+}
+
 void Pane::cancel_pending_load() {
     if (pending_load_) g_source_remove(pending_load_);
     pending_load_ = 0;
@@ -254,7 +260,7 @@ void Pane::update_navigation() {
     bool loading = webkit_web_view_is_loading(view_);
     gtk_button_set_icon_name(GTK_BUTTON(reload_),
                              loading ? "process-stop-symbolic" : "view-refresh-symbolic");
-    gtk_widget_set_tooltip_text(reload_, loading ? "Stop" : "Reload (Ctrl+R)");
+    gtk_widget_set_tooltip_text(reload_, loading ? "Stop" : "Reload (F5)");
 }
 
 void Pane::update_progress() {

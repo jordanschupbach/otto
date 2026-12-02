@@ -7,6 +7,9 @@
 //        (while hints are up: Esc cancels, Backspace un-types a character)
 //   j/k  scroll down/up (hold to keep scrolling)
 //   Ctrl+d/Ctrl+u  scroll down/up half a page
+//   gg/G  jump to the top/bottom of the scroll target
+//   H/L  go back/forward in this pane's history
+//   u / Ctrl+r  reopen a closed tab / close it again
 //   Esc  leave a text field, so the keys above work again
 //
 // Injected by Otto into an isolated script world: it shares the page's DOM but
@@ -217,7 +220,10 @@
 
   // --- scrolling -----------------------------------------------------------------
 
-  const SCROLL_STEP = 60;  // px per j/k press (key repeat makes holding smooth)
+  const SCROLL_STEP = 60;  // px per j/k press
+  // WebKit delivers queued keys in order. Ignore old repeats even if their
+  // keyup hasn't reached the page yet.
+  const MAX_REPEAT_AGE_MS = 50;
 
   function canScrollY(el) {
     if (el.scrollHeight <= el.clientHeight) return false;
@@ -265,20 +271,74 @@
     return scrollableAtCenter() || largestScrollable();
   }
 
-  // `amount(viewHeight)` gives the distance in px; direction is +1 down, -1 up.
-  function scroll(direction, amount) {
-    const target = scrollTarget();
-    const viewHeight = target ? target.clientHeight : innerHeight;
-    const options = { top: direction * amount(viewHeight), behavior: "instant" };
+  function scrollBy(target, top) {
+    const options = { top, behavior: "instant" };
     if (target) target.scrollBy(options);
     else window.scrollBy(options);
   }
-  const step = () => SCROLL_STEP;
-  const halfPage = (viewHeight) => Math.max(SCROLL_STEP, Math.round(viewHeight / 2));
+
+  function scrollHalfPage(direction) {
+    const target = scrollTarget();
+    const height = target ? target.clientHeight : innerHeight;
+    scrollBy(target, direction * Math.max(SCROLL_STEP, Math.round(height / 2)));
+  }
+
+  function scrollToEdge(direction) {
+    cancelScrollRepeat();
+    const target = scrollTarget();
+    const scroller = target || document.scrollingElement || document.documentElement;
+    // Scroll to the clamped edge, including containers with negative scrollTop.
+    const top = direction * (scroller?.scrollHeight || 0);
+    (target || window).scrollTo({ top, behavior: "instant" });
+  }
+
+  let pendingRepeat = null;
+
+  function cancelScrollRepeat() {
+    if (!pendingRepeat) return;
+    cancelAnimationFrame(pendingRepeat.frame);
+    pendingRepeat = null;
+  }
+
+  function flushScrollRepeat() {
+    const { direction, times } = pendingRepeat;
+    pendingRepeat = null;
+    if (session || isEditable(deepActiveElement())) return;
+
+    const cutoff = performance.now() - MAX_REPEAT_AGE_MS;
+    let count = 0;
+    for (const time of times) {
+      if (time >= cutoff) count++;
+    }
+    if (count) scrollBy(scrollTarget(), direction * SCROLL_STEP * count);
+  }
+
+  function scrollKey(event, direction) {
+    if (!event.repeat) {
+      cancelScrollRepeat();
+      scrollBy(scrollTarget(), direction * SCROLL_STEP);
+      return;
+    }
+    if (performance.now() - event.timeStamp > MAX_REPEAT_AGE_MS) return;
+
+    // Keep the OS repeat rate, with one target lookup and scroll per frame.
+    const key = event.code || event.key;
+    if (pendingRepeat &&
+        (pendingRepeat.key !== key || pendingRepeat.direction !== direction)) cancelScrollRepeat();
+    if (!pendingRepeat) {
+      pendingRepeat = { key, direction, times: [], frame: requestAnimationFrame(flushScrollRepeat) };
+    }
+    pendingRepeat.times.push(event.timeStamp);
+  }
 
   // --- key dispatch ---------------------------------------------------------------
 
+  const G_SEQUENCE_TIMEOUT_MS = 1000;
+  let lastG = -Infinity;
+
   window.addEventListener("keydown", (event) => {
+    const previousG = lastG;
+    if (event.key !== "g" || !event.repeat) lastG = -Infinity;
     if (session) return onHintKey(event);
     if (event.altKey || event.metaKey) return;
 
@@ -292,8 +352,12 @@
     if (event.ctrlKey) {
       if (event.shiftKey) return;
       switch (event.key) {
-        case "d": scroll(+1, halfPage); break;
-        case "u": scroll(-1, halfPage); break;
+        case "d": scrollHalfPage(+1); break;
+        case "u": scrollHalfPage(-1); break;
+        case "r":
+          if (!event.isTrusted) return;
+          if (!event.repeat) window.webkit.messageHandlers.otto.postMessage({ type: "redo-close-tab" });
+          break;
         default: return;
       }
       event.preventDefault();
@@ -305,13 +369,34 @@
       case "f":
       case "F":
         if (event.repeat) return;
+        cancelScrollRepeat();
         show(event.key === "F");
         break;
       case "j":
-        scroll(+1, step);
+        scrollKey(event, +1);
         break;
       case "k":
-        scroll(-1, step);
+        scrollKey(event, -1);
+        break;
+      case "g":
+        if (event.repeat) break;
+        if (event.timeStamp - previousG <= G_SEQUENCE_TIMEOUT_MS) scrollToEdge(-1);
+        else lastG = event.timeStamp;
+        break;
+      case "G":
+        if (!event.repeat) scrollToEdge(+1);
+        break;
+      case "u":
+        if (!event.isTrusted) return;
+        if (!event.repeat) window.webkit.messageHandlers.otto.postMessage({ type: "undo-close-tab" });
+        break;
+      case "H":
+      case "L":
+        if (!event.repeat) {
+          cancelScrollRepeat();
+          if (event.key === "H") history.back();
+          else history.forward();
+        }
         break;
       default:
         return;
@@ -319,6 +404,17 @@
     event.preventDefault();
     event.stopImmediatePropagation();
   }, true);
+
+  window.addEventListener("keyup", (event) => {
+    if (pendingRepeat?.key === (event.code || event.key)) cancelScrollRepeat();
+  }, true);
+  window.addEventListener("focusin", () => { lastG = -Infinity; }, true);
+  for (const type of ["blur", "pagehide"]) {
+    window.addEventListener(type, () => {
+      lastG = -Infinity;
+      cancelScrollRepeat();
+    });
+  }
 
   // Hint positions go stale once the page moves.
   for (const type of ["scroll", "resize", "blur", "pagehide"])
